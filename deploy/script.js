@@ -37,11 +37,56 @@ function safeUrl(u) {
   if (!u) return "";
   const trimmed = String(u).trim();
   if (/^https?:\/\//i.test(trimmed)) return esc(trimmed);
+  if (/^(javascript|data|vbscript):/i.test(trimmed)) return "";
   return "https://" + esc(trimmed);
+}
+
+function safeImgUrl(u) {
+  if (!u) return "";
+  const trimmed = String(u).trim();
+  if (/^(https?:\/\/|data:image\/(png|jpeg|jpg|webp|gif);base64,)/i.test(trimmed)) {
+    return trimmed.replace(/['"()\\<>]/g, ch => "\\" + ch);
+  }
+  return "";
 }
 
 function validateEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function legacyBtoa(str) {
+  try {
+    return btoa(unescape(encodeURIComponent(str)));
+  } catch (e) {
+    return "";
+  }
+}
+
+async function hashPassword(email, pass) {
+  const normalized = `koottu_v1:${String(email || "").trim().toLowerCase()}:${pass}`;
+  if (window.crypto && window.crypto.subtle && window.TextEncoder) {
+    try {
+      const bytes = new TextEncoder().encode(normalized);
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+      return `sha256:${hex}`;
+    } catch (e) {}
+  }
+  return `legacy:${legacyBtoa(normalized)}`;
+}
+
+async function verifyStoredPassword(email, pass, stored) {
+  if (!stored) return { ok: false, upgrade: false };
+  const expected = await hashPassword(email, pass);
+  if (stored === expected) return { ok: true, upgrade: false };
+  if (stored === legacyBtoa(pass) || stored === btoaSafe(pass)) {
+    return { ok: true, upgrade: true, newHash: expected };
+  }
+  return { ok: false, upgrade: false };
+}
+
+function btoaSafe(str) {
+  try { return btoa(str); } catch (e) { return ""; }
 }
 
 /* ============ DATABASE / STORAGE FUNCTIONS ============ */
@@ -152,12 +197,31 @@ async function uploadPhotoIfPossible(dataUrl, userEmail) {
 
 /* ---- Juniors ---- */
 async function dbAddJunior(j) {
-  if (!DB) return null;
+  if (!DB) return { ok: false, reason: "offline", data: null };
   try {
-    const { data, error } = await DB.from("juniors").upsert(j, { onConflict: "email" }).select().single();
+    let existing = null;
+    try { existing = await dbGetJuniorByEmail(j.email); } catch (e) {}
+
+    const writeRow = row => existing
+      ? DB.from("juniors").update(row).eq("email", j.email).select().single()
+      : DB.from("juniors").insert(row).select().single();
+
+    let row = { ...j }, data = null, error = null, tries = 0;
+    do {
+      ({ data, error } = await writeRow(row));
+      if (!error) return { ok: true, data };
+      const col = (error.message || "").match(/'([a-z_]+)' column/i);
+      if (col && Object.prototype.hasOwnProperty.call(row, col[1])) {
+        delete row[col[1]];
+        tries++;
+      } else break;
+    } while (tries < 8);
+
     if (error && error.code !== "PGRST205") console.warn("Add junior:", error.message);
-    return data;
-  } catch (e) { return null; }
+    return { ok: false, reason: error && error.message, data: null };
+  } catch (e) {
+    return { ok: false, reason: e.message, data: null };
+  }
 }
 
 async function dbGetJuniorByEmail(email) {
@@ -167,6 +231,15 @@ async function dbGetJuniorByEmail(email) {
     if (error) return null;
     return (data && data[0]) || null;
   } catch (e) { return null; }
+}
+
+async function dbUpdateJuniorPhoto(email, photo) {
+  if (!DB || !email) return false;
+  try {
+    const { error } = await DB.from("juniors").update({ photo }).eq("email", email);
+    if (error) console.warn("Update junior photo:", error.message);
+    return !error;
+  } catch (e) { return false; }
 }
 
 async function dbUpdateJuniorPassword(email, passHash) {
@@ -196,49 +269,107 @@ async function dbGetJuniorMatch(email) {
   } catch (e) { return null; }
 }
 
-async function dbGetMentorMatches(email, college) {
-  if (!DB) return [];
+async function dbGetMentorMatches(email) {
+  if (!DB || !email) return [];
   try {
-    let q = DB.from("matches").select("*").eq("status", "active");
-    if (email) q = q.eq("mentor_email", email);
-    else if (college) q = q.eq("college", college);
-    const { data, error } = await q;
+    const { data, error } = await DB.from("matches").select("*").eq("status", "active").eq("mentor_email", email);
     if (error) { console.warn("Mentor matches:", error.message); return []; }
     return data || [];
   } catch (e) { return []; }
 }
 
+async function dbGetActiveMatchesForCollege(college) {
+  if (!DB || !college) return [];
+  try {
+    const { data, error } = await DB.from("matches").select("mentor_email").eq("status", "active").eq("college", college);
+    if (error) { console.warn("College matches:", error.message); return []; }
+    return data || [];
+  } catch (e) { return []; }
+}
+
 async function dbEndMatch(id) {
-  if (!DB || !id) return;
+  if (!DB || !id) return false;
   try {
     const { error } = await DB.from("matches").update({ status: "ended" }).eq("id", id);
-    if (error) console.warn("End match:", error.message);
-  } catch (e) {}
+    if (error) { console.warn("End match:", error.message); return false; }
+    return true;
+  } catch (e) { return false; }
 }
 
 /* ---- Real-time Messaging (Two-Way Chat) ---- */
+function getLocalChat(matchId) {
+  try { return JSON.parse(localStorage.getItem(`kootu_chat_${matchId}`) || "[]"); }
+  catch (e) { return []; }
+}
+
+function saveLocalChat(matchId, msgs) {
+  try { localStorage.setItem(`kootu_chat_${matchId}`, JSON.stringify(msgs.slice(-200))); }
+  catch (e) {}
+}
+
+function mergeChatMessages(existing, incoming) {
+  const seenIds = new Set();
+  const seenClientIds = new Set();
+  const merged = [];
+
+  const add = m => {
+    if (!m) return;
+    if (m.id != null) {
+      const k = String(m.id);
+      if (seenIds.has(k)) return;
+      seenIds.add(k);
+    }
+    if (m._clientId) {
+      if (seenClientIds.has(m._clientId)) return;
+      seenClientIds.add(m._clientId);
+    }
+    // Deduplicate optimistic pending copy when confirmed server row arrives
+    if (m.id != null) {
+      const dupIdx = merged.findIndex(x =>
+        x._pending &&
+        x.sender_email === m.sender_email &&
+        x.content === m.content &&
+        Math.abs(new Date(x.created_at).getTime() - new Date(m.created_at).getTime()) < 15000
+      );
+      if (dupIdx !== -1) {
+        merged[dupIdx] = m;
+        return;
+      }
+    }
+    merged.push(m);
+  };
+
+  (existing || []).forEach(add);
+  (incoming || []).forEach(add);
+  merged.sort((a, b) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime());
+  return merged;
+}
+
 async function dbLoadMessages(matchId) {
   if (!matchId) return [];
-  if (!DB) {
-    try {
-      return JSON.parse(localStorage.getItem(`kootu_chat_${matchId}`) || "[]");
-    } catch (e) { return []; }
-  }
+  const local = getLocalChat(matchId);
+  if (!DB) return local;
   try {
     const { data, error } = await DB.from("messages").select("*").eq("match_id", matchId).order("created_at", { ascending: true });
     if (error) {
       console.warn("Load messages:", error.message);
-      return JSON.parse(localStorage.getItem(`kootu_chat_${matchId}`) || "[]");
+      return local;
     }
-    return data || [];
+    const pendingLocal = local.filter(m => m._pending);
+    const merged = mergeChatMessages(data || [], pendingLocal);
+    saveLocalChat(matchId, merged);
+    return merged;
   } catch (e) {
-    return JSON.parse(localStorage.getItem(`kootu_chat_${matchId}`) || "[]");
+    return local;
   }
 }
 
 async function dbSendMessage(matchId, senderRole, senderEmail, senderName, content) {
   if (!matchId || !content) return null;
+  const clientId = `c_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const msgObj = {
+    _clientId: clientId,
+    _pending: true,
     match_id: matchId,
     sender_role: senderRole,
     sender_email: senderEmail,
@@ -247,15 +378,11 @@ async function dbSendMessage(matchId, senderRole, senderEmail, senderName, conte
     created_at: new Date().toISOString()
   };
 
-  // Always keep a local copy
-  try {
-    const key = `kootu_chat_${matchId}`;
-    const local = JSON.parse(localStorage.getItem(key) || "[]");
-    local.push(msgObj);
-    localStorage.setItem(key, JSON.stringify(local));
-  } catch (e) {}
-
-  if (!DB) return msgObj;
+  if (!DB) {
+    const local = mergeChatMessages(getLocalChat(matchId), [msgObj]);
+    saveLocalChat(matchId, local);
+    return msgObj;
+  }
 
   try {
     const { data, error } = await DB.from("messages").insert({
@@ -265,20 +392,34 @@ async function dbSendMessage(matchId, senderRole, senderEmail, senderName, conte
       sender_name: senderName,
       content: content
     }).select().single();
-    if (error) { console.warn("Send message:", error.message); return msgObj; }
-    return data || msgObj;
+
+    if (error || !data) {
+      console.warn("Send message:", error && error.message);
+      const local = mergeChatMessages(getLocalChat(matchId), [msgObj]);
+      saveLocalChat(matchId, local);
+      return msgObj;
+    }
+    const local = mergeChatMessages(getLocalChat(matchId), [data]);
+    saveLocalChat(matchId, local);
+    return data;
   } catch (e) {
+    const local = mergeChatMessages(getLocalChat(matchId), [msgObj]);
+    saveLocalChat(matchId, local);
     return msgObj;
   }
+}
+
+function unsubscribeRealtimeChat() {
+  if (realtimeChannel && DB) {
+    try { DB.removeChannel(realtimeChannel); } catch (e) {}
+  }
+  realtimeChannel = null;
 }
 
 function subscribeRealtimeChat(matchId, onNewMsg) {
   if (!DB || !matchId) return;
   try {
-    if (realtimeChannel) {
-      DB.removeChannel(realtimeChannel);
-      realtimeChannel = null;
-    }
+    unsubscribeRealtimeChat();
     realtimeChannel = DB.channel(`chat_${matchId}`)
       .on("postgres_changes", {
         event: "INSERT",
@@ -303,24 +444,29 @@ async function dbAddFeedback(entry) {
     user_email: entry.user_email || "",
     user_role: entry.user_role || "student",
     college: entry.college || "",
-    category: entry.category || "Feedback",
-    rating: entry.rating || 5,
-    message: entry.message || "",
-    created_at: new Date().toISOString()
+    category: (entry.category || "feedback").toLowerCase(),
+    rating: Math.min(5, Math.max(1, parseInt(entry.rating, 10) || 5)),
+    message: (entry.message || "").slice(0, 1000)
   };
 
-  try {
-    const localList = JSON.parse(localStorage.getItem("kootu_feedback") || "[]");
-    localList.unshift({ ...rec, id: Date.now() });
-    localStorage.setItem("kootu_feedback", JSON.stringify(localList));
-  } catch (e) {}
-
-  if (!DB) return { ok: true, offline: true };
+  if (!DB) {
+    try {
+      const localList = JSON.parse(localStorage.getItem("kootu_feedback") || "[]");
+      localList.unshift({ ...rec, id: Date.now(), _pending: true, created_at: new Date().toISOString() });
+      localStorage.setItem("kootu_feedback", JSON.stringify(localList));
+    } catch (e) {}
+    return { ok: true, offline: true };
+  }
 
   try {
     const { data, error } = await DB.from("feedback").insert(rec).select().single();
     if (error) {
       console.warn("Add feedback:", error.message);
+      try {
+        const localList = JSON.parse(localStorage.getItem("kootu_feedback") || "[]");
+        localList.unshift({ ...rec, id: Date.now(), _pending: true, created_at: new Date().toISOString() });
+        localStorage.setItem("kootu_feedback", JSON.stringify(localList));
+      } catch (e) {}
       return { ok: false, reason: error.message };
     }
     return { ok: true, data };
@@ -330,23 +476,23 @@ async function dbAddFeedback(entry) {
 }
 
 async function dbLoadFeedback(email) {
-  if (!DB) {
+  const readLocal = () => {
     try {
       const localList = JSON.parse(localStorage.getItem("kootu_feedback") || "[]");
       return email ? localList.filter(x => x.user_email === email) : localList.slice(0, 10);
     } catch (e) { return []; }
-  }
+  };
+
+  if (!DB) return readLocal();
   try {
-    let q = DB.from("feedback").select("*").order("created_at", { ascending: false }).limit(10);
+    let q = DB.from("feedback").select("*").order("created_at", { ascending: false }).limit(20);
     if (email) q = q.eq("user_email", email);
     const { data, error } = await q;
-    if (error) {
-      const localList = JSON.parse(localStorage.getItem("kootu_feedback") || "[]");
-      return email ? localList.filter(x => x.user_email === email) : localList.slice(0, 10);
-    }
-    return data || [];
+    if (error) return readLocal();
+    const pending = readLocal().filter(x => x._pending);
+    return pending.concat(data || []);
   } catch (e) {
-    return [];
+    return readLocal();
   }
 }
 
@@ -451,13 +597,31 @@ let S = {
   },
   deck: [],
   allDeck: [],
+  mentorSlots: {}, // { [mentorEmail]: activeMenteeCount }
   idx: 0,
   matched: null,
   matchedAt: null,
   matchId: null,
   activeMentee: null, // For mentor chat
-  chat: []
+  chat: [],
+  activeScreen: "welcome"
 };
+
+function computeMatchPct(mentor) {
+  const jp = S.juniorProfile || {};
+  const jSkills = new Set((jp.skills || []).map(x => String(x).toLowerCase()));
+  const mSkills = (mentor.skills || []).map(x => String(x).toLowerCase());
+  let score = 60;
+  if (jp.branch && mentor.branch && jp.branch === mentor.branch) score += 15;
+  if (jSkills.size > 0 && mSkills.length > 0) {
+    const overlap = mSkills.filter(s => jSkills.has(s)).length;
+    const denom = Math.min(jSkills.size, mSkills.length);
+    score += Math.round((overlap / denom) * 24);
+  } else {
+    score += 18;
+  }
+  return Math.min(99, Math.max(55, score));
+}
 
 /* ===== Mentorship trial lock (1 week) ===== */
 const TRIAL_DAYS = 7;
@@ -469,17 +633,24 @@ function trialDaysLeft() {
 
 function saveMatchLS() {
   try {
-    localStorage.setItem("kootu_match", JSON.stringify({ m: S.matched, at: S.matchedAt, id: S.matchId }));
+    localStorage.setItem("kootu_match", JSON.stringify({
+      email: S.email,
+      m: S.matched,
+      at: S.matchedAt,
+      id: S.matchId
+    }));
   } catch (e) {}
 }
 
-function loadMatchLS() {
+function loadMatchLS(forEmail) {
   try {
     const s = JSON.parse(localStorage.getItem("kootu_match") || "null");
-    if (s && s.m) {
+    if (s && s.m && (!forEmail || !s.email || s.email === forEmail)) {
       S.matched = s.m;
       S.matchedAt = s.at;
       S.matchId = s.id || null;
+    } else if (s && forEmail && s.email && s.email !== forEmail) {
+      clearMatchLS();
     }
   } catch (e) {}
 }
@@ -520,14 +691,27 @@ function reg(id, html) {
 }
 
 function show(id, push = true) {
+  // Unsubscribe live chat channel when navigating away from chat screens
+  if (id !== "mChat" && id !== "jMatch") {
+    unsubscribeRealtimeChat();
+  }
   Object.values(screens).forEach(s => s.classList.remove("active"));
   if (!screens[id]) return;
+  S.activeScreen = id;
   screens[id].classList.add("active");
   screens[id].scrollTop = 0;
   if (push) {
     try { history.pushState({ screen: id }, "", "#" + id); } catch (e) {}
   }
   if (renderers[id]) renderers[id]();
+}
+
+function navBack(fallback) {
+  if (history.length > 1 && history.state && history.state.screen && history.state.screen !== fallback) {
+    history.back();
+  } else {
+    show(fallback || "welcome");
+  }
 }
 
 window.addEventListener("popstate", (e) => {
@@ -548,10 +732,49 @@ function toast(msg) {
   t.textContent = msg;
   t.classList.add("show");
   clearTimeout(t._t);
-  t._t = setTimeout(() => t.classList.remove("show"), 2200);
+  t._t = setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+/* Styled in-app confirmation modal (replaces native confirm()) */
+function showConfirm(title, message, confirmText, onConfirm) {
+  let ov = document.getElementById("confirmModal");
+  if (!ov) {
+    ov = document.createElement("div");
+    ov.id = "confirmModal";
+    ov.className = "modal-overlay";
+    ov.innerHTML = `<div class="modal-sheet" role="dialog" aria-modal="true">
+      <h4 id="cmTitle"></h4>
+      <p id="cmMsg"></p>
+      <div class="modal-acts">
+        <button class="btn btn-ghost" id="cmCancel">Cancel</button>
+        <button class="btn btn-primary" id="cmOk"></button>
+      </div>
+    </div>`;
+    app.appendChild(ov);
+    ov.addEventListener("click", e => { if (e.target === ov) ov.classList.remove("show"); });
+  }
+  document.getElementById("cmTitle").textContent = title;
+  document.getElementById("cmMsg").textContent = message;
+  const okBtn = document.getElementById("cmOk");
+  const cancelBtn = document.getElementById("cmCancel");
+  okBtn.textContent = confirmText || "Confirm";
+  cancelBtn.onclick = () => ov.classList.remove("show");
+  okBtn.onclick = () => {
+    ov.classList.remove("show");
+    if (onConfirm) onConfirm();
+  };
+  ov.classList.add("show");
 }
 
 /* ============ SCREENS DEFINITIONS ============ */
+
+/* 0. Loading screen (shown during autoResume) */
+reg("loading", `
+<div class="loader-wrap">
+  ${logoHTML(110)}
+  <div class="spinner" aria-label="Loading"></div>
+  <div class="muted" style="font-size:14px">Loading your campus hub…</div>
+</div>`);
 
 /* 1. Welcome */
 reg("welcome", `
@@ -576,7 +799,7 @@ ${starSVG("bottom:150px;left:18px;width:26px", "var(--accent)")}
 
 /* 2. Choose College */
 reg("college", `
-<div class="topbar"><span class="back" onclick="history.back()">←</span><span class="t">Choose your college</span><span style="width:40px"></span></div>
+<div class="topbar"><span class="back" role="button" tabindex="0" aria-label="Back" onclick="navBack('welcome')">←</span><span class="t">Choose your college</span><span style="width:40px"></span></div>
 ${starSVG("top:70px;right:20px;width:26px", "var(--pink)")}
 <div class="pad" style="flex:1;position:relative;z-index:2">
   <p class="muted" style="margin-top:0">We match you only within your own campus — so guidance feels close and relatable.</p>
@@ -656,7 +879,7 @@ function filterColleges() {
 
 /* 3. Choose Role */
 reg("role", `
-<div class="topbar"><span class="back" onclick="history.back()">←</span><span class="t">Who are you?</span><span style="width:40px"></span></div>
+<div class="topbar"><span class="back" role="button" tabindex="0" aria-label="Back" onclick="navBack('college')">←</span><span class="t">Who are you?</span><span style="width:40px"></span></div>
 ${starSVG("top:64px;right:24px;width:30px", "var(--accent)")}
 <div class="pad" style="position:relative;z-index:2">
   <div class="banner" id="roleCollege"></div>
@@ -710,16 +933,27 @@ reg("resetPass", `
 ${cloudSVG("top:54px;right:-6px;width:60px;opacity:.85")}
 <div class="pad" style="position:relative;z-index:2">
   <div style="text-align:center;margin:2px 0 10px">${logoHTML(90)}</div>
-  <div class="banner">🔑 Enter your registered email and a new password</div>
+  <div class="banner" id="resetBanner">🔑 Enter your registered email to receive a password reset link</div>
   <label class="fld">College Email</label>
   <input id="resetEmail" type="email" placeholder="you@college.ac.in">
-  <label class="fld">New Password</label>
-  <input id="resetPass1" type="password" placeholder="At least 6 characters">
-  <label class="fld">Confirm New Password</label>
-  <input id="resetPass2" type="password" placeholder="Re-enter your new password">
-  <button class="btn btn-primary" id="btnResetSubmit" style="margin-top:22px" onclick="doResetPassword()">Save &amp; Log In</button>
+  <div id="resetOfflineFields" style="display:none">
+    <label class="fld">New Password</label>
+    <input id="resetPass1" type="password" placeholder="At least 6 characters">
+    <label class="fld">Confirm New Password</label>
+    <input id="resetPass2" type="password" placeholder="Re-enter your new password">
+  </div>
+  <button class="btn btn-primary" id="btnResetSubmit" style="margin-top:22px" onclick="doResetPassword()">Send Reset Link</button>
   <button class="btn btn-ghost" style="margin-top:10px" onclick="show('login')">Cancel</button>
 </div>`);
+
+renderers["resetPass"] = () => {
+  const offline = !DB;
+  document.getElementById("resetOfflineFields").style.display = offline ? "block" : "none";
+  document.getElementById("resetBanner").textContent = offline
+    ? "🔑 Offline mode: reset your local device password"
+    : "🔑 Enter your registered email to receive a secure password reset link";
+  document.getElementById("btnResetSubmit").textContent = offline ? "Save & Log In" : "Send Reset Link";
+};
 
 function setAuthMode(mode) {
   S.authMode = mode;
@@ -757,37 +991,40 @@ function loginBack() {
 
 async function doResetPassword() {
   const email = (document.getElementById("resetEmail").value || "").trim().toLowerCase();
-  const p1 = document.getElementById("resetPass1").value || "";
-  const p2 = document.getElementById("resetPass2").value || "";
-
   if (!email || !validateEmail(email)) { toast("Please enter a valid email address"); return; }
-  if (!p1 || p1.length < 6) { toast("Password must be at least 6 characters"); return; }
-  if (p1 !== p2) { toast("Passwords do not match"); return; }
 
   const btn = document.getElementById("btnResetSubmit");
   btn.disabled = true;
-  btn.textContent = "Updating...";
 
   try {
-    const encoded = btoa(p1);
-    // 1. Update in local storage
+    // Online mode: require email verification via Supabase Auth (prevents account takeover)
+    if (DB && DB.auth) {
+      btn.textContent = "Sending...";
+      const redirectTo = window.location.origin + window.location.pathname;
+      const { error } = await DB.auth.resetPasswordForEmail(email, { redirectTo });
+      if (error) {
+        toast("Could not send reset email: " + error.message);
+        return;
+      }
+      toast("📩 Reset link sent! Check your email inbox.");
+      show("login");
+      return;
+    }
+
+    // Offline-only local account reset
+    const p1 = document.getElementById("resetPass1").value || "";
+    const p2 = document.getElementById("resetPass2").value || "";
+    if (!p1 || p1.length < 6) { toast("Password must be at least 6 characters"); return; }
+    if (p1 !== p2) { toast("Passwords do not match"); return; }
+
+    btn.textContent = "Updating...";
     const users = JSON.parse(localStorage.getItem("kootu_users") || "{}");
     if (!users[email]) {
-      users[email] = { email, pass: encoded };
-    } else {
-      users[email].pass = encoded;
+      toast("No local account found for that email.");
+      return;
     }
+    users[email].pass = await hashPassword(email, p1);
     localStorage.setItem("kootu_users", JSON.stringify(users));
-
-    // 2. Update cloud juniors table
-    await dbUpdateJuniorPassword(email, encoded);
-
-    // 3. Update Supabase Auth if applicable
-    if (DB && DB.auth) {
-      try {
-        await DB.auth.updateUser({ password: p1 });
-      } catch (e) {}
-    }
 
     toast("✅ Password reset! Logging you in...");
     S.email = email;
@@ -796,7 +1033,7 @@ async function doResetPassword() {
     toast("Error: " + e.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = "Save & Log In";
+    btn.textContent = DB ? "Send Reset Link" : "Save & Log In";
   }
 }
 
@@ -826,66 +1063,43 @@ async function doAuth() {
   submitBtn.textContent = "Verifying...";
 
   try {
-    // 1. Try Supabase Auth if DB is alive
+    const passHash = await hashPassword(email, pass);
+    const users = JSON.parse(localStorage.getItem("kootu_users") || "{}");
+
+    // 1. Supabase Auth check
+    let supabaseAuthOk = false;
+    let supabaseAuthErr = null;
     if (DB && DB.auth) {
       if (S.authMode === "signup") {
-        const { data: upData, error: upErr } = await DB.auth.signUp({
+        const { error: upErr } = await DB.auth.signUp({
           email,
           password: pass,
           options: { data: { name: S.name, role: S.role, college: S.college } }
         });
         if (upErr && !upErr.message.includes("already registered")) {
           toast(upErr.message);
-          submitBtn.disabled = false;
-          submitBtn.textContent = "Create Account";
           return;
         }
+        supabaseAuthOk = true;
       } else {
-        const { data: inData, error: inErr } = await DB.auth.signInWithPassword({
-          email,
-          password: pass
-        });
-        if (inErr) {
-          console.warn("Supabase auth warning:", inErr.message);
-        }
+        const { error: inErr } = await DB.auth.signInWithPassword({ email, password: pass });
+        if (!inErr) supabaseAuthOk = true;
+        else supabaseAuthErr = inErr;
       }
     }
 
-    // Save offline user credentials & verify
-    try {
-      const users = JSON.parse(localStorage.getItem("kootu_users") || "{}");
-      if (S.authMode === "signup") {
-        users[email] = { name: S.name, role: S.role, college: S.college, pass: btoa(pass) };
-        localStorage.setItem("kootu_users", JSON.stringify(users));
-        if (S.role === "junior" && DB) {
-          await dbAddJunior({
-            name: S.name,
-            email: S.email,
-            college: S.college,
-            pass_hash: btoa(pass)
-          });
-        }
-      } else if (users[email] && users[email].pass && users[email].pass !== btoa(pass)) {
-        let cloudPassMatch = false;
-        const jrCloud = await dbGetJuniorByEmail(email);
-        if (jrCloud && jrCloud.pass_hash === btoa(pass)) {
-          cloudPassMatch = true;
-          users[email].pass = btoa(pass);
-          localStorage.setItem("kootu_users", JSON.stringify(users));
-        }
-        if (!cloudPassMatch) {
-          toast("Incorrect password. Tap 'Forgot password?' below to reset it.");
-          submitBtn.disabled = false;
-          submitBtn.textContent = "Sign In";
-          return;
-        }
+    // 2. Credential storage (signup) & verification (login)
+    if (S.authMode === "signup") {
+      users[email] = { name: S.name, role: S.role, college: S.college, pass: passHash };
+      localStorage.setItem("kootu_users", JSON.stringify(users));
+      if (S.role === "junior" && DB) {
+        await dbAddJunior({
+          name: S.name,
+          email: S.email,
+          college: S.college,
+          pass_hash: passHash
+        });
       }
-    } catch (e) {}
-
-    // Check existing role & profile
-    if (S.authMode === "login") {
-      await loadReturningProfile(email);
-    } else {
       saveMeLS();
       if (S.role === "mentor") show("mProfile");
       else {
@@ -893,23 +1107,103 @@ async function doAuth() {
         await restoreJuniorMatch();
         show("jHome");
       }
+      return;
     }
+
+    // Login path: verify password strictly when not already verified by Supabase Auth
+    if (!supabaseAuthOk) {
+      let verified = false;
+
+      // Check local salted hash (or upgrade legacy btoa hash)
+      if (users[email] && users[email].pass) {
+        const check = await verifyStoredPassword(email, pass, users[email].pass);
+        if (check.ok) {
+          verified = true;
+          if (check.upgrade) {
+            users[email].pass = check.newHash;
+            localStorage.setItem("kootu_users", JSON.stringify(users));
+            if (DB) await dbUpdateJuniorPassword(email, check.newHash);
+          }
+        }
+      }
+
+      // Check cloud juniors pass_hash (allows cross-device login for juniors)
+      if (!verified && DB) {
+        const jrCloud = await dbGetJuniorByEmail(email);
+        if (jrCloud && jrCloud.pass_hash) {
+          const check = await verifyStoredPassword(email, pass, jrCloud.pass_hash);
+          if (check.ok) {
+            verified = true;
+            users[email] = {
+              ...(users[email] || {}),
+              name: jrCloud.name || "Student",
+              role: "junior",
+              college: jrCloud.college,
+              pass: check.upgrade ? check.newHash : jrCloud.pass_hash
+            };
+            localStorage.setItem("kootu_users", JSON.stringify(users));
+            if (check.upgrade) await dbUpdateJuniorPassword(email, check.newHash);
+          } else {
+            toast("Incorrect password. Tap 'Forgot password?' to reset it.");
+            return;
+          }
+        } else if (supabaseAuthErr) {
+          const msg = supabaseAuthErr.message || "";
+          if (msg.toLowerCase().includes("email not confirmed")) {
+            toast("Please verify your email inbox before signing in.");
+          } else {
+            toast("Incorrect email or password.");
+          }
+          return;
+        }
+      }
+
+      if (!verified && (!DB || (users[email] && users[email].pass))) {
+        toast("Incorrect email or password.");
+        return;
+      }
+    } else {
+      // Cache verified salted hash locally for offline access
+      users[email] = { ...(users[email] || {}), pass: passHash };
+      localStorage.setItem("kootu_users", JSON.stringify(users));
+    }
+
+    await loadReturningProfile(email);
   } catch (err) {
     console.warn("Auth error:", err);
-    toast("Login completed");
+    toast("Sign in failed. Please try again.");
   } finally {
     submitBtn.disabled = false;
     submitBtn.textContent = S.authMode === "signup" ? "Create Account" : "Sign In";
   }
 }
 
+function applyJuniorCloudProfile(jrCloud) {
+  if (!jrCloud) return;
+  if (jrCloud.college) S.college = jrCloud.college;
+  if (jrCloud.name) S.name = jrCloud.name;
+  S.juniorProfile = {
+    branch: jrCloud.branch || S.juniorProfile.branch || "Computer Science",
+    year: jrCloud.year || S.juniorProfile.year || "1st Year",
+    skills: Array.isArray(jrCloud.skills) ? jrCloud.skills : (S.juniorProfile.skills || []),
+    bio: jrCloud.bio || "",
+    photo: jrCloud.photo || ""
+  };
+}
+
 async function loadReturningProfile(email) {
-  // 1. Check junior match first
-  const matchRow = await dbGetJuniorMatch(email);
+  const [matchRow, jrCloud, mentor] = await Promise.all([
+    dbGetJuniorMatch(email),
+    dbGetJuniorByEmail(email),
+    dbGetMentorByEmail(email)
+  ]);
+
+  // 1. Junior with active match (also restores junior profile fields)
   if (matchRow) {
     S.role = "junior";
     S.college = matchRow.college;
     S.name = matchRow.junior_name || "Student";
+    if (jrCloud) applyJuniorCloudProfile(jrCloud);
     S.matchId = matchRow.id;
     S.matchedAt = new Date(matchRow.started_at).getTime();
     const fullMentor = await dbGetMentorByEmail(matchRow.mentor_email);
@@ -918,30 +1212,36 @@ async function loadReturningProfile(email) {
       college: matchRow.college,
       branch: "", year: "", gender: "", skills: [], ach: [], bio: "", photo: "", linkedin: ""
     };
+    saveMatchLS();
     saveMeLS();
     await buildDeck();
     show("jHome");
     return;
   }
 
-  // 2. Check juniors cloud table
-  const jrCloud = await dbGetJuniorByEmail(email);
+  // 2. Junior without active match
   if (jrCloud) {
     S.role = "junior";
-    S.college = jrCloud.college;
-    S.name = jrCloud.name || "Student";
+    S.matched = null;
+    S.matchedAt = null;
+    S.matchId = null;
+    clearMatchLS();
+    applyJuniorCloudProfile(jrCloud);
     saveMeLS();
     await buildDeck();
     show("jHome");
     return;
   }
 
-  // 3. Check mentor profile
-  const mentor = await dbGetMentorByEmail(email);
+  // 3. Mentor profile
   if (mentor) {
     S.role = "mentor";
     S.college = mentor.college;
     S.name = mentor.name;
+    S.matched = null;
+    S.matchedAt = null;
+    S.matchId = null;
+    clearMatchLS();
     S.mentorProfile = {
       branch: mentor.branch || "",
       year: mentor.year || "",
@@ -960,15 +1260,17 @@ async function loadReturningProfile(email) {
     return;
   }
 
-  // 4. Fallback to local storage
+  // 4. Fallback to local storage (matching email only)
   const localMe = loadMeLS();
   if (localMe && localMe.email === email) {
     S.role = localMe.role || "junior";
     S.college = localMe.college;
     S.name = localMe.name || "Student";
     if (localMe.profile) S.mentorProfile = localMe.profile;
+    if (localMe.juniorProfile) S.juniorProfile = localMe.juniorProfile;
     if (S.role === "mentor") show("mHome");
     else {
+      loadMatchLS(email);
       await buildDeck();
       show("jHome");
     }
@@ -976,13 +1278,14 @@ async function loadReturningProfile(email) {
   }
 
   const users = JSON.parse(localStorage.getItem("kootu_users") || "{}");
-  if (users[email]) {
+  if (users[email] && users[email].college) {
     S.role = users[email].role || "junior";
     S.college = users[email].college;
     S.name = users[email].name || "Student";
     saveMeLS();
     if (S.role === "mentor") show("mHome");
     else {
+      loadMatchLS(email);
       await buildDeck();
       show("jHome");
     }
@@ -997,7 +1300,7 @@ async function restoreJuniorMatch() {
   S.matched = null;
   S.matchedAt = null;
   S.matchId = null;
-  if (!DB) { loadMatchLS(); return; }
+  if (!DB) { loadMatchLS(S.email); return; }
   try {
     const row = await dbGetJuniorMatch(S.email);
     if (row) {
@@ -1009,18 +1312,20 @@ async function restoreJuniorMatch() {
         gender: "", skills: [], ach: [], bio: "", photo: "", linkedin: ""
       };
       saveMatchLS();
+    } else {
+      clearMatchLS();
     }
   } catch (e) {
-    loadMatchLS();
+    loadMatchLS(S.email);
   }
 }
 
-/* 5. Mentor Profile Setup */
+/* 5. Mentor Profile Setup / Edit */
 reg("mProfile", `
-<div class="topbar"><span class="back" onclick="history.back()">←</span><span class="t">Mentor profile</span><span style="width:40px"></span></div>
+<div class="topbar"><span class="back" onclick="mentorProfileBack()">←</span><span class="t" id="mProfileTitle">Mentor profile</span><span style="width:40px"></span></div>
 <div class="progress"><i style="width:100%"></i></div>
 <div class="pad">
-  <p class="muted" style="margin-top:6px">Juniors from ${esc(S.college || "your college")} will see this.</p>
+  <p class="muted" id="mProfileCollegeHint" style="margin-top:6px">Juniors from your college will see this.</p>
   <label class="fld">Branch</label>
   <select id="mBranch"></select>
   <div class="grid2">
@@ -1033,9 +1338,11 @@ reg("mProfile", `
     <option value="2" selected>2 Juniors (Standard)</option>
     <option value="3">3 Juniors (Active)</option>
   </select>
-  <label class="fld">Profile photo <small class="hint">(shown after match)</small></label>
+  <label class="fld">Current Role / Headline <small class="hint">(optional)</small></label>
+  <input id="mQual" placeholder="e.g. Incoming SDE @ TCS · IEEE Chair">
+  <label class="fld">Profile photo <small class="hint">(shown on your card)</small></label>
   <input id="mPhoto" type="file" accept="image/*" onchange="previewPhoto(event)">
-  <div id="mPhotoPrev" style="display:none;margin-top:8px"><img id="mPhotoImg" alt="" style="width:64px;height:64px;border-radius:14px;object-fit:cover;border:2px solid #2b2b2b"></div>
+  <div id="mPhotoPrev" style="display:none;margin-top:8px"><img id="mPhotoImg" alt="Profile preview" style="width:64px;height:64px;border-radius:14px;object-fit:cover;border:2px solid #2b2b2b"></div>
   <label class="fld">What can you help with?</label>
   <div class="chips" id="mSkills"></div>
   <label class="fld">Key achievements <small class="hint">(one per line)</small></label>
@@ -1048,19 +1355,52 @@ reg("mProfile", `
   <button class="btn btn-primary" id="btnPublishMentor" style="margin:20px 0 30px" onclick="saveMentor()">Publish my profile</button>
 </div>`);
 
+function mentorProfileBack() {
+  if (S.mentorProfile && S.mentorProfile.branch && S.mentorProfile.skills && S.mentorProfile.skills.length) {
+    show("mHome");
+  } else {
+    navBack("role");
+  }
+}
+
 renderers["mProfile"] = () => {
+  const p = S.mentorProfile || {};
+  const isEditing = !!(p.branch && Array.isArray(p.skills) && p.skills.length);
+  document.getElementById("mProfileTitle").textContent = isEditing ? "Edit mentor profile" : "Mentor profile";
+  document.getElementById("mProfileCollegeHint").textContent = `Juniors from ${S.college || "your college"} will see this.`;
+  document.getElementById("btnPublishMentor").textContent = isEditing ? "Save profile changes" : "Publish my profile";
+
   const b = document.getElementById("mBranch");
   if (!b.children.length) BRANCHES.forEach(x => b.add(new Option(x, x)));
-  const sk = document.getElementById("mSkills");
-  if (!sk.children.length) {
-    SKILL_BANK.forEach(s => {
-      const c = document.createElement("span");
-      c.className = "chip";
-      c.textContent = s;
-      c.onclick = () => c.classList.toggle("on");
-      sk.appendChild(c);
-    });
+  if (p.branch) b.value = p.branch;
+  if (p.year) document.getElementById("mYear").value = p.year;
+  if (p.gender) document.getElementById("mGender").value = p.gender;
+  if (p.capacity) document.getElementById("mCapacity").value = String(p.capacity);
+  document.getElementById("mQual").value = p.qual || "";
+  document.getElementById("mAch").value = Array.isArray(p.ach) ? p.ach.join("\n") : "";
+  document.getElementById("mLinkedin").value = p.linkedin || "";
+  document.getElementById("mBio").value = p.bio || "";
+  countBioWords();
+
+  const imgSafe = safeImgUrl(p.photo || _photoData);
+  if (imgSafe) {
+    _photoData = p.photo || _photoData;
+    document.getElementById("mPhotoPrev").style.display = "block";
+    document.getElementById("mPhotoImg").src = imgSafe;
+  } else {
+    document.getElementById("mPhotoPrev").style.display = "none";
   }
+
+  const sk = document.getElementById("mSkills");
+  const selected = new Set(p.skills || []);
+  sk.innerHTML = "";
+  SKILL_BANK.forEach(s => {
+    const c = document.createElement("span");
+    c.className = "chip" + (selected.has(s) ? " on" : "");
+    c.textContent = s;
+    c.onclick = () => c.classList.toggle("on");
+    sk.appendChild(c);
+  });
 };
 
 function genderEmoji(g) {
@@ -1128,6 +1468,10 @@ function openCropper(src, onDone) {
     cropCenter();
     cropApplyTransform();
     document.getElementById("cropModal").classList.add("show");
+  };
+  Crop.img.onerror = () => {
+    closeCropper();
+    toast("Could not load that image. Please try another photo.");
   };
   Crop.img.src = src;
 }
@@ -1197,7 +1541,16 @@ function initCropper() {
   stage.addEventListener("touchstart", start, { passive: false });
   stage.addEventListener("touchmove", move, { passive: false });
   stage.addEventListener("touchend", end);
+  stage.addEventListener("touchcancel", end);
 }
+
+/* Global keyboard accessibility for role="button" elements */
+document.addEventListener("keydown", e => {
+  if ((e.key === "Enter" || e.key === " ") && e.target && e.target.getAttribute && e.target.getAttribute("role") === "button") {
+    e.preventDefault();
+    e.target.click();
+  }
+});
 
 async function saveMentor() {
   const chosen = [...document.querySelectorAll("#mSkills .chip.on")].map(c => c.textContent);
@@ -1218,12 +1571,12 @@ async function saveMentor() {
     year: document.getElementById("mYear").value,
     gender: document.getElementById("mGender").value,
     capacity: parseInt(document.getElementById("mCapacity").value, 10) || 2,
-    qual: "",
+    qual: (document.getElementById("mQual").value || "").trim(),
     skills: chosen,
     ach: (document.getElementById("mAch").value || "").split("\n").map(s => s.trim()).filter(Boolean),
     linkedin: (document.getElementById("mLinkedin").value || "").trim(),
     photo: finalPhoto || "",
-    bio: document.getElementById("mBio").value || "Here to help you navigate campus life and growth."
+    bio: (document.getElementById("mBio").value || "").trim() || "Here to help you navigate campus life and growth."
   };
 
   const record = {
@@ -1248,40 +1601,43 @@ async function saveMentor() {
   if (DB) {
     const res = await dbAddMentor(record);
     if (res && res.ok) toast("✅ Profile published to your campus");
-    else toast("⚠️ Saved locally (cloud sync retry scheduled)");
+    else toast("⚠️ Saved locally — cloud sync failed. Check connection.");
   } else {
     toast("Saved locally (offline mode)");
   }
 
   pubBtn.disabled = false;
-  pubBtn.textContent = "Publish my profile";
+  pubBtn.textContent = "Save profile changes";
   show("mHome");
 }
 
 /* 6. Mentor Home */
 reg("mHome", `
-<div class="topbar"><span class="t">Mentor Hub 👋</span><span class="iconbtn" title="Log out" onclick="logout()">⎋</span></div>
+<div class="topbar"><span class="t">Mentor Hub 👋</span><span class="iconbtn" title="Log out" role="button" tabindex="0" aria-label="Log out" onclick="logout()">⎋</span></div>
 <div class="pad" id="mHomeBody"></div>
 <div class="tabbar">
-  <div class="tab on" onclick="show('mHome')"><span class="i">🏠</span>Home</div>
-  <div class="tab" onclick="show('mPreview')"><span class="i">👤</span>Preview Card</div>
-  <div class="tab" onclick="show('feedback')"><span class="i">💡</span>Feedback</div>
+  <div class="tab on" role="button" tabindex="0" onclick="show('mHome')"><span class="i">🏠</span>Home</div>
+  <div class="tab" role="button" tabindex="0" onclick="show('mPreview')"><span class="i">👤</span>Preview Card</div>
+  <div class="tab" role="button" tabindex="0" onclick="show('feedback')"><span class="i">💡</span>Feedback</div>
 </div>`);
 
 renderers["mHome"] = () => {
-  const p = S.mentorProfile;
+  const p = S.mentorProfile || {};
+  const photoSafe = safeImgUrl(p.photo);
   document.getElementById("mHomeBody").innerHTML = `
     <div class="banner">📍 ${esc(S.college)} · 🧑‍🏫 ${esc(p.branch)}, ${esc(p.year)}</div>
     <div class="profcard">
       <div class="row">
-        <div class="avatar editable" onclick="changeHomePhoto()" style="${p.photo ? `background-image:url('${esc(p.photo)}')` : `background:linear-gradient(135deg,var(--primary),var(--pink));display:grid;place-items:center;color:#fff;font-size:24px`}">${p.photo ? "" : (esc(S.name[0]) || "M").toUpperCase()}<span class="cam-badge">📷</span></div>
-        <div style="flex:1">
+        <div class="avatar editable" role="button" tabindex="0" aria-label="Change profile photo" onclick="changeHomePhoto()" style="${photoSafe ? `background-image:url('${photoSafe}')` : `background:linear-gradient(135deg,var(--primary),var(--pink));display:grid;place-items:center;color:#fff;font-size:24px`}">${photoSafe ? "" : esc((S.name[0] || "M").toUpperCase())}<span class="cam-badge">📷</span></div>
+        <div style="flex:1;min-width:0">
           <div style="font-weight:800;font-size:17px">${esc(S.name)}</div>
           <div class="muted" style="font-size:13px">${esc(p.branch)} · ${esc(p.year)}</div>
-          <div class="tag" style="display:inline-block;margin-top:4px">Capacity: max ${p.capacity || 2} juniors</div>
+          ${p.qual ? `<div style="font-size:12.5px;margin-top:2px;font-weight:600">${esc(p.qual)}</div>` : ""}
+          <div class="tag" style="display:inline-block;margin-top:5px">Capacity: max ${p.capacity || 2} juniors</div>
         </div>
       </div>
-      <div class="pill-list">${(p.skills || []).map(s => `<span class="tag">${esc(s)}</span>`).join("")}</div>
+      <div class="pill-list" style="margin-top:10px">${(p.skills || []).map(s => `<span class="tag">${esc(s)}</span>`).join("")}</div>
+      <button class="btn btn-soft" style="margin-top:12px;padding:10px 14px;font-size:14px" onclick="show('mProfile')">✏️ Edit Profile Details</button>
     </div>
     <h3 style="margin:22px 0 6px">Your Active Mentees</h3>
     <p class="muted" style="margin:0 0 12px;font-size:13px">Juniors from ${esc(S.college)} you are currently guiding 🌱</p>
@@ -1295,67 +1651,92 @@ renderers["mHome"] = () => {
 async function loadMentees() {
   const el = document.getElementById("menteeList");
   if (!el) return;
-  const rows = await dbGetMentorMatches(S.email, S.college);
+  const rows = await dbGetMentorMatches(S.email);
   if (!rows.length) {
-    el.innerHTML = emptyMenteeCard(`When juniors from ${esc(S.college || "your college")} connect with you, they will appear here.`);
+    el.innerHTML = emptyMenteeCard(`When juniors from ${S.college || "your college"} connect with you, they will appear here.`);
     return;
   }
 
   const jrMap = {};
   if (DB) {
-    try {
-      const { data: jrRows } = await DB.from("juniors").select("email, photo, branch, year");
-      (jrRows || []).forEach(j => { jrMap[j.email] = j; });
-    } catch(e) {}
+    const emails = [...new Set(rows.map(r => r.junior_email).filter(Boolean))];
+    if (emails.length) {
+      try {
+        const { data: jrRows } = await DB.from("juniors").select("email, photo, branch, year").in("email", emails);
+        (jrRows || []).forEach(j => { jrMap[j.email] = j; });
+      } catch (e) {}
+    }
   }
 
-  el.innerHTML = rows.map(r => {
+  el.innerHTML = "";
+  rows.forEach(r => {
     const jData = jrMap[r.junior_email] || {};
-    const photo = jData.photo;
-    const subText = (jData.branch && jData.year)
-      ? `${esc(jData.branch)} · ${esc(jData.year)} · ${esc(r.junior_email || "")}`
-      : esc(r.junior_email || "");
-    const avatarHtml = photo
-      ? `<div class="avatar" style="background-image:url('${esc(photo)}');border:2px solid #2b2b2b"></div>`
+    const photoSafe = safeImgUrl(jData.photo);
+    const subParts = [];
+    if (jData.branch && jData.year) subParts.push(`${jData.branch} · ${jData.year}`);
+    if (r.junior_email) subParts.push(r.junior_email);
+    const subText = subParts.join(" · ");
+
+    const avatarHtml = photoSafe
+      ? `<div class="avatar" style="background-image:url('${photoSafe}');border:2px solid #2b2b2b"></div>`
       : `<div class="avatar" style="background:var(--lav-soft);display:grid;place-items:center;font-size:22px">🎓</div>`;
 
-    return `
-    <div class="profcard" style="margin-top:10px">
+    const card = document.createElement("div");
+    card.className = "profcard";
+    card.style.marginTop = "10px";
+    card.innerHTML = `
       <div class="row">
         ${avatarHtml}
-        <div style="flex:1">
+        <div style="flex:1;min-width:0">
           <div style="font-weight:800">${esc(r.junior_name || "Junior")}</div>
-          <div class="muted" style="font-size:13px">${subText}</div>
+          <div class="muted" style="font-size:13px;overflow-wrap:anywhere">${esc(subText)}</div>
         </div>
       </div>
       <div class="mentee-actions">
-        <button class="btn btn-sm btn-sm-primary" onclick="openMentorChat(${r.id}, '${esc(r.junior_name)}', '${esc(r.junior_email)}')">💬 Chat</button>
-        <button class="btn btn-sm btn-sm-ghost" onclick="confirmEndMentorship(${r.id})">End mentorship</button>
-      </div>
-    </div>`;
-  }).join("");
+        <button class="btn btn-sm btn-sm-primary" data-act="chat">💬 Chat</button>
+        <button class="btn btn-sm btn-sm-ghost" data-act="end">End mentorship</button>
+      </div>`;
+
+    card.querySelector('[data-act="chat"]').addEventListener("click", () => {
+      openMentorChat(r.id, r.junior_name || "Junior", r.junior_email || "", jData.photo || "");
+    });
+    card.querySelector('[data-act="end"]').addEventListener("click", () => {
+      confirmEndMentorship(r.id, r.junior_name || "this junior");
+    });
+    el.appendChild(card);
+  });
 }
 
 function emptyMenteeCard(msg) {
   return `<div class="profcard" style="text-align:center;padding:24px"><div style="font-size:40px">📭</div><div style="font-weight:700;margin-top:6px">No mentees yet</div><div class="muted" style="font-size:13px;margin-top:4px">${esc(msg)}</div></div>`;
 }
 
-function confirmEndMentorship(id) {
-  if (confirm("Are you sure you want to conclude this mentorship?")) {
-    dbEndMatch(id).then(() => {
-      toast("Mentorship concluded");
+function confirmEndMentorship(id, juniorName) {
+  showConfirm(
+    "End mentorship?",
+    `Are you sure you want to conclude your mentorship with ${juniorName}? This frees up your slot.`,
+    "End mentorship",
+    async () => {
+      const ok = await dbEndMatch(id);
+      if (ok || !DB) toast("Mentorship concluded");
+      else toast("Could not update match. Check your connection.");
       loadMentees();
-    });
-  }
+    }
+  );
 }
 
 /* 7. Mentor Preview */
 reg("mPreview", `
-<div class="topbar"><span class="back" onclick="history.back()">←</span><span class="t">Card Preview</span><span style="width:40px"></span></div>
-<div class="deck" style="margin-bottom:20px" id="mPreviewDeck"></div>`);
+<div class="topbar"><span class="back" onclick="show('mHome')">←</span><span class="t">Card Preview</span><span style="width:40px"></span></div>
+<div class="deck" style="margin-bottom:14px" id="mPreviewDeck"></div>
+<div class="tabbar">
+  <div class="tab" role="button" tabindex="0" onclick="show('mHome')"><span class="i">🏠</span>Home</div>
+  <div class="tab on" role="button" tabindex="0" onclick="show('mPreview')"><span class="i">👤</span>Preview Card</div>
+  <div class="tab" role="button" tabindex="0" onclick="show('feedback')"><span class="i">💡</span>Feedback</div>
+</div>`);
 
 renderers["mPreview"] = () => {
-  const p = S.mentorProfile;
+  const p = S.mentorProfile || {};
   const m = {
     name: S.name,
     college: S.college,
@@ -1364,11 +1745,12 @@ renderers["mPreview"] = () => {
     gender: p.gender,
     linkedin: p.linkedin,
     photo: p.photo || "",
-    skills: p.skills,
-    qual: p.qual,
-    ach: p.ach.length ? p.ach : ["New mentor — ready to help"],
-    bio: p.bio,
-    pct: 92
+    skills: p.skills || [],
+    qual: p.qual || "",
+    ach: (p.ach && p.ach.length) ? p.ach : ["New mentor — ready to help"],
+    bio: p.bio || "",
+    capacity: p.capacity || 2,
+    pct: 95
   };
   document.getElementById("mPreviewDeck").innerHTML = cardHTML(m, false);
 };
@@ -1376,11 +1758,11 @@ renderers["mPreview"] = () => {
 /* 8. Mentor Chat with Junior */
 reg("mChat", `
 <div class="chathead">
-  <span class="back" onclick="history.back()">←</span>
-  <div class="av" style="background:var(--lav-soft)">🎓</div>
+  <span class="back" role="button" tabindex="0" aria-label="Back" onclick="show('mHome')">←</span>
+  <div class="av" id="mChatAv" style="background:var(--lav-soft)">🎓</div>
   <div style="flex:1;min-width:0">
     <div class="nm" id="mChatTitle">Mentee</div>
-    <div class="sub" id="mChatSub">Active Mentorship · Tap back to exit</div>
+    <div class="sub" id="mChatSub">Active Mentorship · Live Chat</div>
   </div>
 </div>
 <div class="chatwrap" id="mChatWrap"></div>
@@ -1389,30 +1771,46 @@ reg("mChat", `
   <button class="btn btn-primary" onclick="sendMentorChat()">Send</button>
 </div>`);
 
-function openMentorChat(matchId, juniorName, juniorEmail) {
-  S.activeMentee = { id: matchId, name: juniorName, email: juniorEmail };
+function openMentorChat(matchId, juniorName, juniorEmail, juniorPhoto) {
+  S.activeMentee = { id: matchId, name: juniorName, email: juniorEmail, photo: juniorPhoto || "" };
   show("mChat");
 }
 
 renderers["mChat"] = async () => {
-  if (!S.activeMentee) { history.back(); return; }
+  if (!S.activeMentee) { show("mHome"); return; }
+  const chatMatchId = S.activeMentee.id;
   document.getElementById("mChatTitle").textContent = S.activeMentee.name;
   document.getElementById("mChatSub").textContent = `${S.activeMentee.email} · Live Chat`;
+
+  const av = document.getElementById("mChatAv");
+  const photoSafe = safeImgUrl(S.activeMentee.photo);
+  if (photoSafe) {
+    av.textContent = "";
+    av.style.backgroundImage = `url('${photoSafe}')`;
+  } else {
+    av.style.backgroundImage = "none";
+    av.style.background = "var(--lav-soft)";
+    av.textContent = "🎓";
+  }
 
   const wrap = document.getElementById("mChatWrap");
   wrap.innerHTML = '<p class="muted center">Loading conversation…</p>';
 
-  const msgs = await dbLoadMessages(S.activeMentee.id);
-  renderMentorChatThread(msgs);
+  S.chat = await dbLoadMessages(chatMatchId);
+  if (S.activeScreen !== "mChat" || !S.activeMentee || S.activeMentee.id !== chatMatchId) return;
+  renderMentorChatThread(S.chat);
 
-  subscribeRealtimeChat(S.activeMentee.id, newMsg => {
-    msgs.push(newMsg);
-    renderMentorChatThread(msgs);
+  subscribeRealtimeChat(chatMatchId, newMsg => {
+    if (S.activeScreen !== "mChat" || !S.activeMentee || S.activeMentee.id !== chatMatchId) return;
+    S.chat = mergeChatMessages(S.chat, [newMsg]);
+    saveLocalChat(chatMatchId, S.chat);
+    renderMentorChatThread(S.chat);
   });
 };
 
 function renderMentorChatThread(msgs) {
   const wrap = document.getElementById("mChatWrap");
+  if (!wrap) return;
   if (!msgs || !msgs.length) {
     wrap.innerHTML = `<div class="empty"><div><div style="font-size:36px">💬</div><h4>Start the conversation</h4><p>Say hello to your mentee and set up your first discussion!</p></div></div>`;
     return;
@@ -1420,9 +1818,10 @@ function renderMentorChatThread(msgs) {
   wrap.innerHTML = msgs.map(c => {
     const isMe = c.sender_role === "mentor" || c.sender_email === S.email;
     const timeStr = c.created_at ? new Date(c.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    const pendingTag = c._pending ? `<span class="pending" title="Pending sync">⏳</span>` : "";
     return `<div class="msg ${isMe ? "me" : "them"}">
       ${esc(c.content)}
-      ${timeStr ? `<div class="time">${esc(timeStr)}</div>` : ""}
+      ${(timeStr || pendingTag) ? `<div class="time">${esc(timeStr)}${pendingTag}</div>` : ""}
     </div>`;
   }).join("");
   wrap.scrollTop = wrap.scrollHeight;
@@ -1432,24 +1831,48 @@ async function sendMentorChat() {
   const inp = document.getElementById("mChatInput");
   const text = (inp.value || "").trim();
   if (!text || !S.activeMentee) return;
+  const matchId = S.activeMentee.id;
   inp.value = "";
-  const sent = await dbSendMessage(S.activeMentee.id, "mentor", S.email, S.name, text);
-  const msgs = await dbLoadMessages(S.activeMentee.id);
-  renderMentorChatThread(msgs);
+  const saved = await dbSendMessage(matchId, "mentor", S.email, S.name, text);
+  if (saved) {
+    S.chat = mergeChatMessages(S.chat, [saved]);
+    renderMentorChatThread(S.chat);
+  }
 }
 
 /* 9. Junior Discover Deck */
 async function buildDeck() {
-  const live = await dbLoadMentors(S.college);
-  const local = MENTORS.filter(m => m.college === S.college);
+  const [live, collegeMatches] = await Promise.all([
+    dbLoadMentors(S.college),
+    DB ? dbGetActiveMatchesForCollege(S.college) : Promise.resolve([])
+  ]);
+
+  const counts = {};
+  (collegeMatches || []).forEach(r => {
+    const k = (r.mentor_email || "").toLowerCase();
+    if (k) counts[k] = (counts[k] || 0) + 1;
+  });
+  S.mentorSlots = counts;
+
+  // Only show hardcoded demo mentors when running offline (never mix into live campus DB)
+  const local = !DB ? MENTORS.filter(m => m.college === S.college) : [];
   const seen = new Set();
   S.allDeck = (live || []).concat(local).filter(m => {
     if (m.college !== S.college) return false;
     const k = (m.email || m.name || "").toLowerCase();
     if (seen.has(k)) return false;
     seen.add(k);
+    // Hide mentors already at full capacity
+    const used = counts[k] || 0;
+    const cap = m.capacity || 2;
+    if (used >= cap) return false;
     return true;
-  });
+  }).map(m => ({
+    ...m,
+    pct: computeMatchPct(m),
+    slotsLeft: Math.max(0, (m.capacity || 2) - (counts[(m.email || "").toLowerCase()] || 0))
+  })).sort((a, b) => b.pct - a.pct);
+
   S.deck = [...S.allDeck];
   S.idx = 0;
 }
@@ -1467,26 +1890,26 @@ function applyDeckFilters() {
 }
 
 reg("jHome", `
-<div class="topbar"><span class="t">Find your mentor</span><span class="iconbtn" title="Log out" onclick="logout()">⎋</span></div>
+<div class="topbar"><span class="t">Find your mentor</span><span class="iconbtn" title="Log out" role="button" tabindex="0" aria-label="Log out" onclick="logout()">⎋</span></div>
 <div id="jBanner" class="pad" style="padding:10px 16px 0"></div>
 <div class="deck-filters">
-  <select class="filter-select" id="filterBranch" onchange="applyDeckFilters()">
+  <select class="filter-select" id="filterBranch" aria-label="Filter by branch" onchange="applyDeckFilters()">
     <option value="">All Branches</option>
   </select>
-  <select class="filter-select" id="filterSkill" onchange="applyDeckFilters()">
+  <select class="filter-select" id="filterSkill" aria-label="Filter by skill" onchange="applyDeckFilters()">
     <option value="">All Skills</option>
   </select>
 </div>
 <div class="deck" id="jDeck"></div>
 <div class="actions" id="jActions">
-  <button class="fab no" onclick="swipe(false)">✕</button>
-  <button class="fab yes" onclick="swipe(true)">♥</button>
+  <button class="fab no" aria-label="Pass" onclick="swipe(false)">✕</button>
+  <button class="fab yes" aria-label="Match with mentor" onclick="swipe(true)">♥</button>
 </div>
 <div class="tabbar">
-  <div class="tab on" onclick="show('jHome')"><span class="i">🔥</span>Discover</div>
-  <div class="tab" onclick="show('jMatch')"><span class="i">💬</span>My mentor</div>
-  <div class="tab" onclick="show('jProfile')"><span class="i">👤</span>Profile</div>
-  <div class="tab" onclick="show('feedback')"><span class="i">💡</span>Feedback</div>
+  <div class="tab on" role="button" tabindex="0" onclick="show('jHome')"><span class="i">🔥</span>Discover</div>
+  <div class="tab" role="button" tabindex="0" onclick="show('jMatch')"><span class="i">💬</span>My mentor</div>
+  <div class="tab" role="button" tabindex="0" onclick="show('jProfile')"><span class="i">👤</span>Profile</div>
+  <div class="tab" role="button" tabindex="0" onclick="show('feedback')"><span class="i">💡</span>Feedback</div>
 </div>`);
 
 renderers["jHome"] = () => {
@@ -1505,10 +1928,18 @@ renderers["jHome"] = () => {
 };
 
 function cardHTML(m, withStamps = true) {
+  const photoSafe = safeImgUrl(m.photo);
+  const pct = m.pct != null ? m.pct : computeMatchPct(m);
+  const slotsLeft = m.slotsLeft != null ? m.slotsLeft : null;
+  const slotBadge = (withStamps && slotsLeft != null)
+    ? `<div class="slot-badge">${slotsLeft} slot${slotsLeft === 1 ? "" : "s"} left</div>`
+    : "";
   return `<div class="swipecard" id="topcard">
     ${withStamps ? '<div class="stamp like" id="stampLike">LIKE</div><div class="stamp nope" id="stampNope">PASS</div>' : ""}
-    <div class="photo" style="${m.photo ? `background-image:url('${esc(m.photo)}')` : "background:linear-gradient(160deg,var(--primary),var(--pink))"};position:relative">
-      ${m.photo ? "" : `<div style="position:absolute;inset:0;display:grid;place-items:center;font-size:96px">${genderEmoji(m.gender)}</div>`}
+    <div class="photo" style="${photoSafe ? `background-image:url('${photoSafe}')` : "background:linear-gradient(160deg,var(--primary),var(--pink))"};position:relative">
+      ${slotBadge}
+      ${withStamps ? `<div class="matchpct">${esc(pct)}% match</div>` : ""}
+      ${photoSafe ? "" : `<div style="position:absolute;inset:0;display:grid;place-items:center;font-size:96px">${genderEmoji(m.gender)}</div>`}
       <div class="who">
         <div style="font-size:22px;font-weight:800">${esc(m.name)}</div>
         <div style="font-size:14px;opacity:.95">${esc(m.branch)} · ${esc(m.year)}</div>
@@ -1526,10 +1957,12 @@ function cardHTML(m, withStamps = true) {
   </div>`;
 }
 
+let _swiping = false;
 function renderDeck() {
+  _swiping = false;
   const d = document.getElementById("jDeck");
   if (!S.deck || S.deck.length === 0) {
-    d.innerHTML = `<div class="empty"><div><div style="font-size:48px">🏫</div><h3>No mentors matching filters</h3><p>Try resetting filters or invite a senior from <b>${esc(S.college)}</b> to join Koottu!</p></div></div>`;
+    d.innerHTML = `<div class="empty"><div><div style="font-size:48px">🏫</div><h3>No mentors available right now</h3><p>Try resetting filters or invite a senior from <b>${esc(S.college)}</b> to join Koottu!</p></div></div>`;
     document.getElementById("jActions").style.visibility = "hidden";
     return;
   }
@@ -1543,14 +1976,14 @@ function renderDeck() {
   enableDrag(document.getElementById("topcard"));
 }
 
-/* Leak-free card drag */
+/* Leak-free card drag with double-swipe guard */
 function enableDrag(card) {
   if (!card) return;
   let sx = 0, sy = 0, dx = 0, dy = 0, drag = false;
   const like = card.querySelector("#stampLike"), nope = card.querySelector("#stampNope");
 
   const move = e => {
-    if (!drag) return;
+    if (!drag || _swiping) return;
     const p = e.touches ? e.touches[0] : e;
     dx = p.clientX - sx;
     dy = p.clientY - sy;
@@ -1567,12 +2000,14 @@ function enableDrag(card) {
     window.removeEventListener("touchmove", move);
     window.removeEventListener("touchend", up);
     card.style.transition = "transform .3s ease";
-    if (dx > 110) {
+    if (!_swiping && dx > 110) {
+      _swiping = true;
       card.style.transform = `translate(500px,${dy}px) rotate(30deg)`;
-      setTimeout(() => swipe(true), 200);
-    } else if (dx < -110) {
+      setTimeout(() => swipe(true, true), 200);
+    } else if (!_swiping && dx < -110) {
+      _swiping = true;
       card.style.transform = `translate(-500px,${dy}px) rotate(-30deg)`;
-      setTimeout(() => swipe(false), 200);
+      setTimeout(() => swipe(false, true), 200);
     } else {
       card.style.transform = "";
       if (like) like.style.opacity = 0;
@@ -1582,6 +2017,7 @@ function enableDrag(card) {
   };
 
   const down = e => {
+    if (_swiping) return;
     drag = true;
     const p = e.touches ? e.touches[0] : e;
     sx = p.clientX;
@@ -1597,79 +2033,97 @@ function enableDrag(card) {
   card.addEventListener("touchstart", down, { passive: true });
 }
 
-async function swipe(like) {
+async function swipe(like, fromDrag = false) {
+  if (_swiping && !fromDrag) return;
   const m = S.deck[S.idx];
-  if (!m) return;
+  if (!m) { _swiping = false; return; }
+  _swiping = true;
 
-  if (like) {
-    if (S.matched) {
-      toast("You already have an active mentor — complete your trial first");
-      return;
-    }
+  try {
+    if (like) {
+      if (S.matched) {
+        toast("You already have an active mentor — complete your trial first");
+        renderDeck();
+        return;
+      }
 
-    // Capacity verification
-    const activeMenteeRows = await dbGetMentorMatches(m.email, m.college);
-    const capacityLimit = m.capacity || 2;
-    if (activeMenteeRows.length >= capacityLimit) {
-      toast(`${esc(m.name)} is at full capacity (${capacityLimit} mentees). Please explore other seniors!`);
-      S.idx++;
-      renderDeck();
-      return;
-    }
+      // Live capacity verification before matching
+      if (DB) {
+        const activeMenteeRows = await dbGetMentorMatches(m.email);
+        const capacityLimit = m.capacity || 2;
+        if (activeMenteeRows.length >= capacityLimit) {
+          toast(`${m.name} is at full capacity (${capacityLimit} mentees). Please explore other seniors!`);
+          S.idx++;
+          renderDeck();
+          return;
+        }
+      }
 
-    S.matched = m;
-    S.matchedAt = Date.now();
-    saveMatchLS();
+      const nowMs = Date.now();
+      let newMatchId = null;
 
-    const createdMatch = await dbAddMatch({
-      junior_name: S.name,
-      junior_email: S.email,
-      college: S.college,
-      mentor_name: m.name,
-      mentor_email: m.email,
-      mentor_id: m.id || null,
-      started_at: new Date(S.matchedAt).toISOString(),
-      status: "active"
-    });
+      if (DB) {
+        const createdMatch = await dbAddMatch({
+          junior_name: S.name,
+          junior_email: S.email,
+          college: S.college,
+          mentor_name: m.name,
+          mentor_email: m.email,
+          mentor_id: m.id || null,
+          started_at: new Date(nowMs).toISOString(),
+          status: "active"
+        });
+        if (!createdMatch || !createdMatch.id) {
+          toast("Could not create match right now. Please check your connection and retry.");
+          renderDeck();
+          return;
+        }
+        newMatchId = createdMatch.id;
+      } else {
+        newMatchId = nowMs;
+      }
 
-    if (createdMatch) {
-      S.matchId = createdMatch.id;
+      S.matched = m;
+      S.matchedAt = nowMs;
+      S.matchId = newMatchId;
       saveMatchLS();
-    } else {
-      S.matchId = Date.now();
+
+      // Plain text welcome message (escaped only at render time)
+      await dbSendMessage(
+        S.matchId,
+        "mentor",
+        m.email,
+        m.name,
+        `Hey ${S.name}! I'm ${(m.name || "your mentor").split(" ")[0]}. Happy to connect on Koottu 🎉 What would you like guidance on first?`
+      );
+
+      const av = document.getElementById("matchAv");
+      const photoSafe = safeImgUrl(m.photo);
+      if (photoSafe) {
+        av.textContent = "";
+        av.style.backgroundImage = `url('${photoSafe}')`;
+        av.style.backgroundSize = "cover";
+        av.style.backgroundPosition = "center";
+      } else {
+        av.style.backgroundImage = "none";
+        av.style.background = "rgba(255,255,255,.25)";
+        av.style.display = "grid";
+        av.style.placeItems = "center";
+        av.style.fontSize = "52px";
+        av.textContent = genderEmoji(m.gender);
+      }
+      document.getElementById("matchSub").textContent = `You and ${m.name} are now connected as mentor & junior.`;
+      S.idx++;
+      _swiping = false;
+      show("jMatched");
+      return;
     }
 
-    // Initialize welcome message
-    await dbSendMessage(
-      S.matchId,
-      "mentor",
-      m.email,
-      m.name,
-      `Hey ${esc(S.name)}! I'm ${esc(m.name.split(" ")[0])}. Happy to connect on Koottu 🎉 What would you like guidance on first?`
-    );
-
-    const av = document.getElementById("matchAv");
-    if (m.photo) {
-      av.textContent = "";
-      av.style.backgroundImage = `url('${esc(m.photo)}')`;
-      av.style.backgroundSize = "cover";
-      av.style.backgroundPosition = "center";
-    } else {
-      av.style.backgroundImage = "none";
-      av.style.background = "rgba(255,255,255,.25)";
-      av.style.display = "grid";
-      av.style.placeItems = "center";
-      av.style.fontSize = "52px";
-      av.textContent = genderEmoji(m.gender);
-    }
-    document.getElementById("matchSub").textContent = `You and ${esc(m.name)} are now connected as mentor & junior.`;
     S.idx++;
-    show("jMatched");
-    return;
+    renderDeck();
+  } finally {
+    _swiping = false;
   }
-
-  S.idx++;
-  renderDeck();
 }
 
 /* 10. Match Celebration */
@@ -1718,36 +2172,43 @@ renderers["jMatch"] = async () => {
   }
 
   const m = S.matched;
+  const chatMatchId = S.matchId;
   head.style.display = "flex";
   const av = document.getElementById("jChatAv");
-  if (m.photo) {
+  const photoSafe = safeImgUrl(m.photo);
+  if (photoSafe) {
     av.textContent = "";
-    av.style.backgroundImage = `url('${esc(m.photo)}')`;
+    av.style.backgroundImage = `url('${photoSafe}')`;
   } else {
     av.style.backgroundImage = "none";
     av.style.background = "linear-gradient(135deg,var(--primary),var(--pink))";
     av.textContent = genderEmoji(m.gender);
   }
   document.getElementById("jChatName").textContent = m.name;
-  document.getElementById("jChatSub").textContent = `${m.branch} · ${m.year} · Tap for profile`;
+  const subParts = [m.branch, m.year, "Tap for profile"].filter(Boolean);
+  document.getElementById("jChatSub").textContent = subParts.join(" · ");
 
   bar.innerHTML = `<div class="chatbar">
-    <input id="chatInput" placeholder="Message ${esc(m.name.split(" ")[0])}..." onkeydown="if(event.key==='Enter')sendChat()">
+    <input id="chatInput" placeholder="Message ${esc((m.name || "mentor").split(" ")[0])}..." onkeydown="if(event.key==='Enter')sendChat()">
     <button class="btn btn-primary" onclick="sendChat()">Send</button>
   </div>`;
 
   wrap.innerHTML = '<p class="muted center">Loading conversation…</p>';
-  const msgs = await dbLoadMessages(S.matchId);
-  renderJuniorChatThread(msgs);
+  S.chat = await dbLoadMessages(chatMatchId);
+  if (S.activeScreen !== "jMatch" || S.matchId !== chatMatchId) return;
+  renderJuniorChatThread(S.chat);
 
-  subscribeRealtimeChat(S.matchId, newMsg => {
-    msgs.push(newMsg);
-    renderJuniorChatThread(msgs);
+  subscribeRealtimeChat(chatMatchId, newMsg => {
+    if (S.activeScreen !== "jMatch" || S.matchId !== chatMatchId) return;
+    S.chat = mergeChatMessages(S.chat, [newMsg]);
+    saveLocalChat(chatMatchId, S.chat);
+    renderJuniorChatThread(S.chat);
   });
 };
 
 function renderJuniorChatThread(msgs) {
   const wrap = document.getElementById("jChatWrap");
+  if (!wrap) return;
   if (!msgs || !msgs.length) {
     wrap.innerHTML = `<div class="empty"><div><div style="font-size:36px">💬</div><h4>Send the first message</h4><p>Ask about subjects, internships, or campus tips!</p></div></div>`;
     return;
@@ -1755,9 +2216,10 @@ function renderJuniorChatThread(msgs) {
   wrap.innerHTML = msgs.map(c => {
     const isMe = c.sender_role === "junior" || c.sender_email === S.email;
     const timeStr = c.created_at ? new Date(c.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    const pendingTag = c._pending ? `<span class="pending" title="Pending sync">⏳</span>` : "";
     return `<div class="msg ${isMe ? "me" : "them"}">
       ${esc(c.content)}
-      ${timeStr ? `<div class="time">${esc(timeStr)}</div>` : ""}
+      ${(timeStr || pendingTag) ? `<div class="time">${esc(timeStr)}${pendingTag}</div>` : ""}
     </div>`;
   }).join("");
   wrap.scrollTop = wrap.scrollHeight;
@@ -1767,36 +2229,42 @@ async function sendChat() {
   const i = document.getElementById("chatInput");
   const t = (i.value || "").trim();
   if (!t || !S.matchId) return;
+  const matchId = S.matchId;
   i.value = "";
-  await dbSendMessage(S.matchId, "junior", S.email, S.name, t);
-  const msgs = await dbLoadMessages(S.matchId);
-  renderJuniorChatThread(msgs);
+  const saved = await dbSendMessage(matchId, "junior", S.email, S.name, t);
+  if (saved) {
+    S.chat = mergeChatMessages(S.chat, [saved]);
+    renderJuniorChatThread(S.chat);
+  }
 }
 
 /* 12. Junior Views Mentor Profile */
 reg("jMentorProfile", `
-<div class="topbar"><span class="back" onclick="history.back()">←</span><span class="t">Mentor Profile</span><span style="width:40px"></span></div>
+<div class="topbar"><span class="back" role="button" tabindex="0" aria-label="Back" onclick="show('jMatch')">←</span><span class="t">Mentor Profile</span><span style="width:40px"></span></div>
 <div class="pad" id="jMentorProfileBody"></div>`);
 
 renderers["jMentorProfile"] = () => {
   const m = S.matched;
   if (!m) { show("jHome"); return; }
   const left = trialDaysLeft();
-  const bigAv = m.photo
-    ? `<div class="avatar" style="width:96px;height:96px;border-radius:50%;background-image:url('${esc(m.photo)}');margin:0 auto"></div>`
+  const photoSafe = safeImgUrl(m.photo);
+  const bigAv = photoSafe
+    ? `<div class="avatar" style="width:96px;height:96px;border-radius:50%;background-image:url('${photoSafe}');margin:0 auto"></div>`
     : `<div class="avatar" style="width:96px;height:96px;border-radius:50%;background:linear-gradient(135deg,var(--primary),var(--pink));display:grid;place-items:center;font-size:44px;margin:0 auto">${genderEmoji(m.gender)}</div>`;
 
+  const subMeta = [m.branch, m.year].filter(Boolean).join(" · ");
   document.getElementById("jMentorProfileBody").innerHTML = `
     <div class="center" style="margin-top:8px">
       ${bigAv}
       <div style="font-weight:800;font-size:20px;margin-top:10px">${esc(m.name)}</div>
-      <div class="muted">${esc(m.branch)} · ${esc(m.year)}</div>
+      ${subMeta ? `<div class="muted">${esc(subMeta)}</div>` : ""}
       <div class="muted" style="font-size:12.5px;margin-top:2px">📍 ${esc(m.college)}</div>
     </div>
     <div class="pill-list" style="margin-top:14px;justify-content:center">${(m.skills || []).map(s => `<span class="tag">${esc(s)}</span>`).join("")}</div>
+    ${m.qual ? `<div class="section-t">Qualifications</div><div style="font-size:14px;font-weight:600">${esc(m.qual)}</div>` : ""}
     ${(m.ach && m.ach.length) ? `<div class="section-t">Achievements</div>${m.ach.map(a => `<div style="font-size:14px;margin:3px 0">✦ ${esc(a)}</div>`).join("")}` : ""}
     ${m.bio ? `<div class="section-t">About</div><div style="font-size:14px;line-height:1.55">${esc(m.bio)}</div>` : ""}
-    ${m.linkedin ? `<div class="hr"></div><div class="kv"><span class="muted">LinkedIn</span><a href="${safeUrl(m.linkedin)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary-dark);font-weight:700">View profile ↗</a></div>` : ""}
+    ${safeUrl(m.linkedin) ? `<div class="hr"></div><div class="kv"><span class="muted">LinkedIn</span><a href="${safeUrl(m.linkedin)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary-dark);font-weight:700">View profile ↗</a></div>` : ""}
     <div class="hr"></div>
     ${left > 0
       ? `<div class="profcard" style="padding:14px;background:var(--lav-soft)">
@@ -1804,9 +2272,18 @@ renderers["jMentorProfile"] = () => {
            <div class="muted" style="font-size:12.5px;margin-top:4px">Give guidance a fair trial! You can switch mentors after <b>${left} day${left > 1 ? "s" : ""}</b>.</div>
          </div>
          <button class="btn btn-ghost" style="margin-top:12px;opacity:.55;cursor:not-allowed" onclick="toast('Available after 1-week trial (${left} day${left > 1 ? 's' : ''} remaining)')">🔒 Change mentor (in ${left} day${left > 1 ? "s" : ""})</button>`
-      : `<button class="btn btn-ghost" onclick="unmatch()">Change mentor / End mentorship</button>`}
+      : `<button class="btn btn-ghost" onclick="confirmUnmatch()">Change mentor / End mentorship</button>`}
   `;
 };
+
+function confirmUnmatch() {
+  showConfirm(
+    "End mentorship?",
+    "Are you sure you want to end this mentorship and discover a new senior?",
+    "End mentorship",
+    unmatch
+  );
+}
 
 async function unmatch() {
   if (trialDaysLeft() > 0) { toast("Available after the 1-week trial period"); return; }
@@ -1822,26 +2299,27 @@ async function unmatch() {
 
 /* 13. Junior Profile Screen */
 reg("jProfile", `
-<div class="topbar"><span class="t">My Profile 🎓</span><span class="iconbtn" title="Log out" onclick="logout()">⎋</span></div>
+<div class="topbar"><span class="t">My Profile 🎓</span><span class="iconbtn" title="Log out" role="button" tabindex="0" aria-label="Log out" onclick="logout()">⎋</span></div>
 <div class="pad" id="jProfileBody"></div>
 <div class="tabbar">
-  <div class="tab" onclick="show('jHome')"><span class="i">🔥</span>Discover</div>
-  <div class="tab" onclick="show('jMatch')"><span class="i">💬</span>My mentor</div>
-  <div class="tab on" onclick="show('jProfile')"><span class="i">👤</span>Profile</div>
-  <div class="tab" onclick="show('feedback')"><span class="i">💡</span>Feedback</div>
+  <div class="tab" role="button" tabindex="0" onclick="show('jHome')"><span class="i">🔥</span>Discover</div>
+  <div class="tab" role="button" tabindex="0" onclick="show('jMatch')"><span class="i">💬</span>My mentor</div>
+  <div class="tab on" role="button" tabindex="0" onclick="show('jProfile')"><span class="i">👤</span>Profile</div>
+  <div class="tab" role="button" tabindex="0" onclick="show('feedback')"><span class="i">💡</span>Feedback</div>
 </div>`);
 
 renderers["jProfile"] = () => {
   const jp = S.juniorProfile || {};
+  const photoSafe = safeImgUrl(jp.photo);
   document.getElementById("jProfileBody").innerHTML = `
     <div class="banner">📍 ${esc(S.college)} · 🎓 Junior Account</div>
     <div class="profcard">
       <div class="row">
-        <div class="avatar editable" onclick="changeJuniorPhoto()" style="${jp.photo ? `background-image:url('${esc(jp.photo)}')` : `background:linear-gradient(135deg,var(--pink),var(--primary));display:grid;place-items:center;color:#fff;font-size:24px`}">${jp.photo ? "" : (esc(S.name[0]) || "J").toUpperCase()}<span class="cam-badge">📷</span></div>
-        <div style="flex:1">
+        <div class="avatar editable" role="button" tabindex="0" aria-label="Change profile photo" onclick="changeJuniorPhoto()" style="${photoSafe ? `background-image:url('${photoSafe}')` : `background:linear-gradient(135deg,var(--pink),var(--primary));display:grid;place-items:center;color:#fff;font-size:24px`}">${photoSafe ? "" : esc((S.name[0] || "J").toUpperCase())}<span class="cam-badge">📷</span></div>
+        <div style="flex:1;min-width:0">
           <div style="font-weight:800;font-size:18px">${esc(S.name)}</div>
           <div class="muted" style="font-size:13px">${esc(jp.branch || "Student")} · ${esc(jp.year || "1st Year")}</div>
-          <div class="muted" style="font-size:12px;margin-top:2px">${esc(S.email)}</div>
+          <div class="muted" style="font-size:12px;margin-top:2px;overflow-wrap:anywhere">${esc(S.email)}</div>
         </div>
       </div>
       <div class="pill-list" style="margin-top:10px">${(jp.skills || []).map(s => `<span class="tag">${esc(s)}</span>`).join("")}</div>
@@ -1908,11 +2386,7 @@ function changeJuniorPhoto() {
       S.juniorProfile.photo = finalUrl;
       saveMeLS();
       if (renderers["jProfile"]) renderers["jProfile"]();
-      if (DB) {
-        try {
-          await DB.from("juniors").update({ photo: finalUrl }).eq("email", S.email);
-        } catch(err) {}
-      }
+      if (DB) await dbUpdateJuniorPhoto(S.email, finalUrl);
       toast("📷 Profile photo updated!");
     });
     e.target.value = "";
@@ -1927,7 +2401,8 @@ async function saveJuniorProfile() {
   const bio = (document.getElementById("jEditBio").value || "").trim();
   const chosenSkills = [...document.querySelectorAll("#jEditSkills .chip.on")].map(c => c.textContent);
 
-  if (newName) S.name = newName;
+  if (!newName) { toast("Please enter your full name"); return; }
+  S.name = newName;
   if (!S.juniorProfile) S.juniorProfile = {};
   S.juniorProfile.branch = branch;
   S.juniorProfile.year = year;
@@ -1940,41 +2415,47 @@ async function saveJuniorProfile() {
 
   saveMeLS();
 
+  let cloudOk = true;
   if (DB) {
-    try {
-      await dbAddJunior({
-        name: S.name,
-        email: S.email,
-        college: S.college,
-        branch: branch,
-        year: year,
-        bio: bio,
-        skills: chosenSkills,
-        photo: S.juniorProfile.photo || ""
-      });
-      if (S.matchId) {
-        await DB.from("matches").update({ junior_name: S.name }).eq("id", S.matchId);
-      }
-    } catch (e) {
-      console.warn("Junior profile save error:", e);
+    const res = await dbAddJunior({
+      name: S.name,
+      email: S.email,
+      college: S.college,
+      branch: branch,
+      year: year,
+      bio: bio,
+      skills: chosenSkills,
+      photo: S.juniorProfile.photo || ""
+    });
+    cloudOk = !!(res && res.ok);
+    if (S.matchId) {
+      try { await DB.from("matches").update({ junior_name: S.name }).eq("id", S.matchId); } catch (e) {}
     }
+  }
+
+  // Re-score discovery deck with updated skills/branch
+  if (S.allDeck && S.allDeck.length) {
+    S.allDeck = S.allDeck.map(m => ({ ...m, pct: computeMatchPct(m) })).sort((a, b) => b.pct - a.pct);
+    S.deck = [...S.allDeck];
   }
 
   btn.disabled = false;
   btn.textContent = "Save Profile Changes";
-  toast("✅ Profile updated!");
+  if (!DB) toast("Saved locally (offline mode)");
+  else if (cloudOk) toast("✅ Profile updated!");
+  else toast("⚠️ Saved locally — cloud sync failed.");
   if (renderers["jProfile"]) renderers["jProfile"]();
 }
 
 /* 14. Feedback, Improvement Recommendations & Issue Reporting (Both Juniors & Seniors) */
-let _fbCategory = "Feedback";
+let _fbCategory = "feedback";
 let _fbRating = 5;
 
 reg("feedback", `
 <div class="topbar">
-  <span class="back" onclick="feedbackBack()">←</span>
+  <span class="back" role="button" tabindex="0" aria-label="Back" onclick="feedbackBack()">←</span>
   <span class="t">Feedback &amp; Ideas 💡</span>
-  <span class="iconbtn" title="Log out" onclick="logout()">⎋</span>
+  <span class="iconbtn" title="Log out" role="button" tabindex="0" aria-label="Log out" onclick="logout()">⎋</span>
 </div>
 <div class="pad" id="feedbackBody" style="flex:1"></div>
 <div class="tabbar" id="feedbackTabbar"></div>`);
@@ -1986,14 +2467,14 @@ function feedbackBack() {
 }
 
 function setFbCategory(cat) {
-  _fbCategory = cat;
+  _fbCategory = String(cat || "feedback").toLowerCase();
   document.querySelectorAll("#fbCatChips .chip").forEach(c => {
-    c.classList.toggle("on", c.dataset.cat === cat);
+    c.classList.toggle("on", c.dataset.cat === _fbCategory);
   });
   const ta = document.getElementById("fbMessage");
   if (ta) {
-    if (cat === "Feedback") ta.placeholder = "Share what you love about Koottu or your mentorship experience... 💜";
-    else if (cat === "Improvement") ta.placeholder = "Suggest a new feature or how we can make Koottu better for your campus... 🚀";
+    if (_fbCategory === "feedback") ta.placeholder = "Share what you love about Koottu or your mentorship experience... 💜";
+    else if (_fbCategory === "improvement") ta.placeholder = "Suggest a new feature or how we can make Koottu better for your campus... 🚀";
     else ta.placeholder = "Describe the bug or issue you faced and which screen it happened on... 🐞";
   }
 }
@@ -2006,27 +2487,38 @@ function setFbRating(val) {
   });
 }
 
+function updateFbCount() {
+  const ta = document.getElementById("fbMessage");
+  const el = document.getElementById("fbCharCount");
+  if (ta && el) el.textContent = `${ta.value.length} / 1000`;
+}
+
 renderers["feedback"] = async () => {
-  _fbCategory = "Feedback";
+  _fbCategory = "feedback";
   _fbRating = 5;
 
   const tabbar = document.getElementById("feedbackTabbar");
   if (S.role === "mentor") {
+    tabbar.style.display = "flex";
     tabbar.innerHTML = `
-      <div class="tab" onclick="show('mHome')"><span class="i">🏠</span>Home</div>
-      <div class="tab" onclick="show('mPreview')"><span class="i">👤</span>Preview Card</div>
-      <div class="tab on" onclick="show('feedback')"><span class="i">💡</span>Feedback</div>
+      <div class="tab" role="button" tabindex="0" onclick="show('mHome')"><span class="i">🏠</span>Home</div>
+      <div class="tab" role="button" tabindex="0" onclick="show('mPreview')"><span class="i">👤</span>Preview Card</div>
+      <div class="tab on" role="button" tabindex="0" onclick="show('feedback')"><span class="i">💡</span>Feedback</div>
+    `;
+  } else if (S.role === "junior") {
+    tabbar.style.display = "flex";
+    tabbar.innerHTML = `
+      <div class="tab" role="button" tabindex="0" onclick="show('jHome')"><span class="i">🔥</span>Discover</div>
+      <div class="tab" role="button" tabindex="0" onclick="show('jMatch')"><span class="i">💬</span>My mentor</div>
+      <div class="tab" role="button" tabindex="0" onclick="show('jProfile')"><span class="i">👤</span>Profile</div>
+      <div class="tab on" role="button" tabindex="0" onclick="show('feedback')"><span class="i">💡</span>Feedback</div>
     `;
   } else {
-    tabbar.innerHTML = `
-      <div class="tab" onclick="show('jHome')"><span class="i">🔥</span>Discover</div>
-      <div class="tab" onclick="show('jMatch')"><span class="i">💬</span>My mentor</div>
-      <div class="tab" onclick="show('jProfile')"><span class="i">👤</span>Profile</div>
-      <div class="tab on" onclick="show('feedback')"><span class="i">💡</span>Feedback</div>
-    `;
+    tabbar.style.display = "none";
+    tabbar.innerHTML = "";
   }
 
-  const roleBadge = S.role === "mentor" ? "🧑‍🏫 Senior Mentor" : "🎓 Junior";
+  const roleBadge = S.role === "mentor" ? "🧑‍🏫 Senior Mentor" : (S.role === "junior" ? "🎓 Junior" : "👋 Guest");
   document.getElementById("feedbackBody").innerHTML = `
     <div class="banner">📍 ${esc(S.college || "Campus")} · ${roleBadge} · ${esc(S.name)}</div>
 
@@ -2036,24 +2528,25 @@ renderers["feedback"] = async () => {
 
       <label class="fld">What would you like to share?</label>
       <div class="chips" id="fbCatChips">
-        <span class="chip on" data-cat="Feedback" onclick="setFbCategory('Feedback')">💜 Feedback</span>
-        <span class="chip" data-cat="Improvement" onclick="setFbCategory('Improvement')">🚀 Improvement</span>
-        <span class="chip" data-cat="Issue" onclick="setFbCategory('Issue')">🐞 Report Issue</span>
+        <span class="chip on" data-cat="feedback" role="button" tabindex="0" onclick="setFbCategory('feedback')">💜 Feedback</span>
+        <span class="chip" data-cat="improvement" role="button" tabindex="0" onclick="setFbCategory('improvement')">🚀 Improvement</span>
+        <span class="chip" data-cat="issue" role="button" tabindex="0" onclick="setFbCategory('issue')">🐞 Report Issue</span>
       </div>
 
       <label class="fld" style="margin-top:16px">How would you rate your experience?</label>
       <div id="fbStars" style="display:flex;gap:10px;font-size:28px;cursor:pointer;user-select:none;margin-top:4px">
-        <span onclick="setFbRating(1)">⭐</span>
-        <span onclick="setFbRating(2)">⭐</span>
-        <span onclick="setFbRating(3)">⭐</span>
-        <span onclick="setFbRating(4)">⭐</span>
-        <span onclick="setFbRating(5)">⭐</span>
+        <span role="button" tabindex="0" aria-label="1 star" onclick="setFbRating(1)">⭐</span>
+        <span role="button" tabindex="0" aria-label="2 stars" onclick="setFbRating(2)">⭐</span>
+        <span role="button" tabindex="0" aria-label="3 stars" onclick="setFbRating(3)">⭐</span>
+        <span role="button" tabindex="0" aria-label="4 stars" onclick="setFbRating(4)">⭐</span>
+        <span role="button" tabindex="0" aria-label="5 stars" onclick="setFbRating(5)">⭐</span>
       </div>
 
       <label class="fld" style="margin-top:16px">Your Message / Recommendation</label>
-      <textarea id="fbMessage" rows="4" placeholder="Share what you love about Koottu or your mentorship experience... 💜"></textarea>
+      <textarea id="fbMessage" rows="4" maxlength="1000" oninput="updateFbCount()" placeholder="Share what you love about Koottu or your mentorship experience... 💜"></textarea>
+      <div id="fbCharCount" class="muted" style="font-size:11.5px;text-align:right;margin-top:3px">0 / 1000</div>
 
-      <button class="btn btn-primary" id="btnSubmitFeedback" style="margin-top:16px" onclick="submitFeedback()">Submit Feedback ✨</button>
+      <button class="btn btn-primary" id="btnSubmitFeedback" style="margin-top:14px" onclick="submitFeedback()">Submit Feedback ✨</button>
     </div>
 
     <h3 style="margin:24px 0 8px">Your Previous Submissions</h3>
@@ -2072,17 +2565,20 @@ async function loadUserFeedbackHistory() {
     return;
   }
   listEl.innerHTML = rows.map(r => {
-    const icon = r.category === "Improvement" ? "🚀" : (r.category === "Issue" ? "🐞" : "💜");
+    const cat = String(r.category || "feedback").toLowerCase();
+    const icon = cat === "improvement" ? "🚀" : (cat === "issue" ? "🐞" : "💜");
+    const label = cat.charAt(0).toUpperCase() + cat.slice(1);
     const dateStr = r.created_at ? new Date(r.created_at).toLocaleDateString() : "";
     const stars = "⭐".repeat(Math.min(5, Math.max(1, r.rating || 5)));
+    const pendingBadge = r._pending ? ` · ⏳ Pending sync` : "";
     return `
       <div class="profcard" style="margin-top:10px;padding:14px">
         <div style="display:flex;justify-content:space-between;align-items:center">
-          <span class="tag">${icon} ${esc(r.category || "Feedback")}</span>
+          <span class="tag">${icon} ${esc(label)}</span>
           <span style="font-size:12px">${stars}</span>
         </div>
         <div style="font-size:14px;margin-top:8px;line-height:1.45">${esc(r.message)}</div>
-        <div class="muted" style="font-size:11px;margin-top:6px;text-align:right">${esc(dateStr)}</div>
+        <div class="muted" style="font-size:11px;margin-top:6px;text-align:right">${esc(dateStr)}${pendingBadge}</div>
       </div>
     `;
   }).join("");
@@ -2111,13 +2607,16 @@ async function submitFeedback() {
   });
 
   msgEl.value = "";
+  updateFbCount();
   btn.disabled = false;
   btn.textContent = "Submit Feedback ✨";
 
-  if (res && res.ok) {
+  if (res && res.ok && !res.offline) {
     toast("🎉 Thank you! Your feedback was saved.");
+  } else if (res && res.offline) {
+    toast("Saved offline on this device.");
   } else {
-    toast("✅ Saved locally! Thank you for your feedback.");
+    toast("⚠️ Cloud save failed — stored locally as pending.");
   }
 
   loadUserFeedbackHistory();
@@ -2125,6 +2624,7 @@ async function submitFeedback() {
 
 /* ============ SESSION & LOGOUT ============ */
 function logout() {
+  unsubscribeRealtimeChat();
   try {
     clearMatchLS();
     localStorage.removeItem("kootu_me");
@@ -2135,7 +2635,7 @@ function logout() {
     role: null, authMode: "login", college: null, name: "Guest", email: "",
     mentorProfile: { branch: "", year: "", gender: "", skills: [], qual: "", ach: [], linkedin: "", photo: "", bio: "", capacity: 2 },
     juniorProfile: { branch: "Computer Science", year: "1st Year", skills: [], bio: "", photo: "" },
-    deck: [], allDeck: [], idx: 0, matched: null, matchedAt: null, matchId: null, activeMentee: null, chat: []
+    deck: [], allDeck: [], mentorSlots: {}, idx: 0, matched: null, matchedAt: null, matchId: null, activeMentee: null, chat: [], activeScreen: "welcome"
   };
   show("welcome");
   toast("Logged out 👋");
@@ -2151,13 +2651,20 @@ function autoResume() {
     if (me.role === "mentor" && me.profile) {
       S.mentorProfile = me.profile;
       _photoData = me.profile.photo || "";
-      show("mHome");
+      show("mHome", false);
       return true;
     } else if (me.role === "junior") {
       if (me.juniorProfile) S.juniorProfile = me.juniorProfile;
-      restoreJuniorMatch().then(() => {
-        buildDeck().then(() => show("jHome"));
-      });
+      show("loading", false);
+      Promise.all([
+        restoreJuniorMatch(),
+        DB ? dbGetJuniorByEmail(S.email) : Promise.resolve(null)
+      ]).then(([, jrCloud]) => {
+        if (jrCloud) applyJuniorCloudProfile(jrCloud);
+        saveMeLS();
+        return buildDeck();
+      }).then(() => show("jHome", false))
+        .catch(() => show("jHome", false));
       return true;
     }
   }
@@ -2172,7 +2679,8 @@ if ("serviceWorker" in navigator) {
 }
 
 /* ============ INITIALIZATION ============ */
-loadMatchLS();
-if (!autoResume()) show("welcome");
+const _bootMe = loadMeLS();
+if (_bootMe && _bootMe.email) loadMatchLS(_bootMe.email);
+if (!autoResume()) show("welcome", false);
 dbLoadColleges();
 initCropper();

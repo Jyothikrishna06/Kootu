@@ -75,7 +75,7 @@ create table if not exists messages (
   created_at timestamptz default now()
 );
 
--- 5. Juniors (store profiles, photos, and credentials in the cloud)
+-- 5. Juniors (store profiles, skills, photos, and credentials in the cloud)
 create table if not exists juniors (
   id bigint generated always as identity primary key,
   name text not null,
@@ -83,11 +83,15 @@ create table if not exists juniors (
   college text not null,
   branch text,
   year text,
+  skills jsonb,
   bio text,
   photo text,
   pass_hash text,
   created_at timestamptz default now()
 );
+
+-- If juniors table already exists, add the skills column safely:
+alter table public.juniors add column if not exists skills jsonb;
 
 -- 6. Feedback, Improvements & Issue Reports (from Juniors & Mentors)
 create table if not exists feedback (
@@ -99,8 +103,11 @@ create table if not exists feedback (
   category text not null,  -- 'feedback' | 'improvement' | 'issue'
   rating int default 5,
   message text not null,
+  status text default 'open', -- 'open' | 'reviewed' | 'resolved'
   created_at timestamptz default now()
 );
+
+alter table public.feedback add column if not exists status text default 'open';
 
 -- Enable Row Level Security
 alter table colleges enable row level security;
@@ -165,6 +172,44 @@ To store profile photos in Supabase Storage instead of database rows:
 2. **Name:** `avatars`
 3. Toggle **Public bucket** to **ON**.
 4. Click **Save**.
+5. Run these policies in **SQL Editor** so the app can upload and display avatars:
+   ```sql
+   create policy "public read avatars" on storage.objects
+     for select using (bucket_id = 'avatars');
+   create policy "allow upload avatars" on storage.objects
+     for insert with check (bucket_id = 'avatars');
+   ```
+
+---
+
+## Part 4B — Recommended Production Security Hardening
+
+The starter policies in Part 2 use `using (true)` for easy classroom/demo testing. **Before sharing widely with real students**, tighten security by enforcing **Supabase Auth** (`authenticated` role + email verification):
+
+1. In Supabase Dashboard → **Authentication → Providers → Email**, keep **Confirm email** enabled and configure your **Site URL** / **Redirect URLs** so password reset emails work properly.
+2. Remove the `pass_hash` column once all users authenticate via Supabase Auth:
+   ```sql
+   alter table public.juniors drop column if exists pass_hash;
+   ```
+3. Replace public `anon` policies on private tables (`messages`, `matches`, `feedback`) with `authenticated`-scoped policies checking `auth.jwt() ->> 'email'`:
+   ```sql
+   drop policy if exists "allow select messages" on public.messages;
+   drop policy if exists "allow insert messages" on public.messages;
+   create policy "participants read messages" on public.messages
+     for select to authenticated using (
+       exists (
+         select 1 from public.matches m
+         where m.id = messages.match_id
+           and (m.junior_email = auth.jwt() ->> 'email' or m.mentor_email = auth.jwt() ->> 'email')
+       )
+     );
+   create policy "participants send messages" on public.messages
+     for insert to authenticated with check (sender_email = auth.jwt() ->> 'email');
+
+   drop policy if exists "allow select feedback" on public.feedback;
+   create policy "own feedback only" on public.feedback
+     for select to authenticated using (user_email = auth.jwt() ->> 'email');
+   ```
 
 ---
 
